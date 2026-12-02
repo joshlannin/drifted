@@ -249,6 +249,16 @@ check("scheduleTimingAndSeasons") {
     expect(ScheduleRules.weatherTime("04:15", seasonsWantWeather: [true, false]) == nil)
     expect(ScheduleRules.weatherTime(nil, seasonsWantWeather: [true]) == nil)
     expect(ScheduleRules.weatherGiveUp(weatherAt: w, playlistAt: 6 * 60) == 5 * 60 + 30)
+    // Night: from nightAt until the morning's first step, whichever side of midnight; a host that comes back
+    // during it still runs the step (0: the night began today, -1: yesterday).
+    let n = ScheduleRules.parseTime("23:30")!
+    expect(ScheduleRules.night(minute: n - 1, nightAt: n, morning: w) == nil && ScheduleRules.night(minute: n, nightAt: n, morning: w) == 0)
+    expect(ScheduleRules.night(minute: 0, nightAt: n, morning: w) == -1 && ScheduleRules.night(minute: w - 1, nightAt: n, morning: w) == -1)
+    expect(ScheduleRules.night(minute: w, nightAt: n, morning: w) == nil && ScheduleRules.night(minute: 12 * 60, nightAt: n, morning: w) == nil)
+    expect(ScheduleRules.night(minute: 20, nightAt: 30, morning: w) == nil && ScheduleRules.night(minute: 30, nightAt: 30, morning: w) == 0
+           && ScheduleRules.night(minute: w, nightAt: 30, morning: w) == nil && ScheduleRules.night(minute: 23 * 60, nightAt: 30, morning: w) == nil)
+    // No morning step: the night lasts six hours.
+    expect(ScheduleRules.night(minute: 5 * 60 + 29, nightAt: n, morning: nil) == -1 && ScheduleRules.night(minute: 5 * 60 + 30, nightAt: n, morning: nil) == nil)
 
     var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "America/Denver")!
     func day(_ y: Int, _ m: Int, _ d: Int, _ h: Int = 12) -> Date { cal.date(from: DateComponents(year: y, month: m, day: d, hour: h))! }

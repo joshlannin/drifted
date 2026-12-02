@@ -380,6 +380,40 @@ if cc -shared -O1 -o "$WORK/libdriftjob.dylib" relay/firmware/main/job.c 2>"$WOR
   api PUT /schedule '{"enabled":false}' >/dev/null
   fault '{}'
 
+  print "Night: at nightAt the table is turned off, and the morning's step turns it back on…"
+  power() { api GET /power | field 'd["on"]'; }
+  paused() { stat 'd.get("paused", False)'; }
+  fault '{"drawSeconds": 900}'
+  api PUT /playlist '{"active":true,"onTable":true,"shuffle":false,"ids":[1,2,3]}' >/dev/null
+  api POST /next >/dev/null
+  [[ "$(paused)" == False && "$(power)" == True ]] || bad "the playlist isn't running before the night: paused $(paused), power $(power)"
+  plays=$(stat 'len(d["plays"])')
+  lamp=$(stat 'd["lamp"]')
+  api PUT /schedule "{\"enabled\":true,\"weatherAt\":null,\"playlistAt\":null,\"nightAt\":\"$(date -v+1M +%H:%M)\",\"seasons\":[]}" >/dev/null
+  [[ "$(api GET /schedule | field 'd["status"]["today"]["night"]')" == pending && "$(power)" == True ]] || bad "night set for the next minute: $(api GET /schedule | field 'd["status"]')"
+  wait_for 90 '[[ "$(power)" == False && "$(paused)" == True ]]' \
+    && [[ "$(stat 'len(d["plays"])')" == $plays && "$(stat 'd["lamp"]')" == "$lamp" && "$(api GET /lamp | field 'd["on"]')" == True ]] \
+    && ok "at nightAt the power switch went off and the ball stopped where it was; the lamp wasn't touched" \
+    || bad "night: power $(power), paused $(paused), plays $(stat 'len(d["plays"])') (was $plays), lamp $(stat 'd["lamp"]')"
+  checkin; sleep 12
+  [[ "$(paused)" == True && "$(logged "schedule: [0-9:]* night")" == 1 && "$(logged "stopping it again")" == 0 ]] || bad "the night step ran twice, or a stopped table was stopped again"
+  R=$(api POST /schedule/run '{"step":"playlist"}')
+  wait_for 30 '[[ "$(paused)" == False && "$(stat "len(d[\"plays\"])")" -gt $plays ]]' && [[ "$(power)" == True ]] \
+    && ok "the morning's playlist step turned the table back on and started the next pattern" || bad "morning after the night: $R, power $(power), paused $(paused)"
+  fault '{"drawSeconds": 900, "ignorePower": 1}'
+  R=$(api POST /schedule/run '{"step":"night"}')
+  sleep 12
+  [[ "$(power)" == False && "$(paused)" == False ]] || bad "run night with the command lost: $R, power $(power), paused $(paused)"
+  checkin
+  wait_for 40 '[[ "$(paused)" == True && "$(logged "stopping it again")" == 1 ]]' \
+    && ok "the stop was lost on the way: at the next look the table was still drawing, and it was stopped again" \
+    || bad "lost night stop: paused $(paused), log $(grep "schedule:" "$WORK/host.log" | tail -2)"
+  fault '{}'
+  api PUT /schedule '{"enabled":false,"nightAt":null}' >/dev/null
+  api PUT /playlist '{"active":false}' >/dev/null
+  api POST /power/on >/dev/null
+  sleep 3
+
   [[ "$(grep -c "link: taking the table" "$WORK/host.log")" == "$wakes" && "$(connection)" == standby ]] \
     && ok "the host never took the table itself: standing by throughout" || bad "the host took the table ($(connection))"
   api PUT /relay '{"jobs":false}' >/dev/null

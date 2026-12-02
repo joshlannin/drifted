@@ -43,6 +43,7 @@ components:
         enabled: { type: boolean }
         weatherAt: { type: [string, "null"], description: "Local HH:mm: fetch today's forecast and draw the weather picture (turns the table on; holds the playlist). null skips it" }
         playlistAt: { type: [string, "null"], description: "Local HH:mm: the playlist carries on. null skips it" }
+        nightAt: { type: [string, "null"], description: "Local HH:mm: the power switch goes off (the ball stops where it is; the lamp isn't touched) until the morning's first step turns the table back on. null (the default): the table runs through the night" }
         location: { type: object, properties: { latitude: { type: number }, longitude: { type: number } }, description: "Fixed coordinates for the forecast" }
         units: { type: string, enum: [fahrenheit, celsius] }
         seasons:
@@ -180,25 +181,25 @@ paths:
                 onTable: { type: boolean, description: "Keep the shuffle on the table: each advance writes the next picks (at most 20) as the table's own playlist (drifted_mix) and starts it with loop on, so the table carries on with no host. Turning it on writes the list without starting it; holds turn the table's loop off" }
       responses: { "200": { description: Playlist } }
   /schedule:
-    get: { summary: "The daily routine (docs/schedule.md) and today's status: {enabled, weatherAt, playlistAt, location, units, seasons, status}; status.weatherAtToday and status.playlistAtToday are when the steps run today (null: off)", responses: { "200": { description: Schedule } } }
+    get: { summary: "The daily routine (docs/schedule.md) and today's status: {enabled, weatherAt, playlistAt, nightAt, location, units, seasons, status}; status.weatherAtToday and status.playlistAtToday are when the steps run today (null: off)", responses: { "200": { description: Schedule } } }
     put:
       summary: "Change the daily routine; fields left out stay as they are. Saved in the state dir (schedule.json). Turning it on, or moving a time, mid-day doesn't run steps whose time has passed"
       requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/Schedule" } } } }
       responses: { "200": { description: Schedule }, "400": { description: Invalid field } }
   /schedule/run:
     post:
-      summary: "Run a step now (for testing; the day's scheduled steps still run). weather fetches today's forecast and draws the picture, holding the playlist; dryRun fetches and builds without drawing. playlist ends the hold and starts the next pattern"
+      summary: "Run a step now (for testing; the day's scheduled steps still run). weather fetches today's forecast and draws the picture, holding the playlist; dryRun fetches and builds without drawing. playlist ends the hold and starts the next pattern. night turns the power switch off"
       requestBody:
         content:
           application/json:
             schema:
               type: object
               properties:
-                step: { type: string, enum: [weather, playlist] }
+                step: { type: string, enum: [weather, playlist, night] }
                 dryRun: { type: boolean, description: "weather only" }
               required: [step]
       responses:
-        "200": { description: "weather dryRun: {forecast, drawing}; playlist: {result}" }
+        "200": { description: "weather dryRun: {forecast, drawing}; playlist, night: {result}" }
         "202": { description: "weather: {forecast: {source, raw, condition, high}, drawing: {name, points, estimatedSeconds}, job}" }
         "409": { description: No location set, or the scheduled weather is running }
   /previous: { post: { summary: Previous pattern, responses: { "200": { description: Job } } } }

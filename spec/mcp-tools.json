@@ -339,7 +339,7 @@
       "name": "playlist"
     },
     {
-      "description": "Drifted's daily routine (docs/schedule.md). At weatherAt (local HH:mm, e.g. 04:15) it fetches today's forecast (WeatherKit, else Open-Meteo) and draws the weather picture: that turns the table on, and the playlist holds so the picture stays. At playlistAt (e.g. 09:00) the playlist carries on. Seasons mix their pattern ids into the playlist and put their colours on the lamp from start to end (the user's own lamp colour comes back after). Turning the table off at night is left to whatever drives the power switch. Call with no arguments to read it and today's status; pass fields to change them (seasons replaces the list); run does a step now (dryRun with weather fetches the forecast and builds the picture without drawing).",
+      "description": "Drifted's daily routine (docs/schedule.md). At weatherAt (local HH:mm, e.g. 04:15) it fetches today's forecast (WeatherKit, else Open-Meteo) and draws the weather picture: that turns the table on, and the playlist holds so the picture stays. At playlistAt (e.g. 09:00) the playlist carries on. Seasons mix their pattern ids into the playlist and put their colours on the lamp from start to end (the user's own lamp colour comes back after). At nightAt (e.g. 23:30) the table is turned off (the power switch: the ball stops where it is, the lamp stays as it is) until the morning's first step turns it back on. Call with no arguments to read it and today's status; pass fields to change them (seasons replaces the list); run does a step now (dryRun with weather fetches the forecast and builds the picture without drawing).",
       "inputSchema": {
         "properties": {
           "dryRun": {
@@ -361,6 +361,13 @@
             },
             "type": "object"
           },
+          "nightAt": {
+            "description": "Local time HH:mm the table is turned off for the night (power switch off: the ball stops at once; the lamp isn't touched) until the morning's weather or playlist step; null lets the table run through the night",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "playlistAt": {
             "description": "Local time HH:mm the playlist carries on; null skips it",
             "type": [
@@ -372,7 +379,8 @@
             "description": "Do this step now",
             "enum": [
               "weather",
-              "playlist"
+              "playlist",
+              "night"
             ],
             "type": "string"
           },

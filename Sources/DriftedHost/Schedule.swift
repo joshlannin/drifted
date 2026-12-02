@@ -2,8 +2,8 @@ import DriftedKit
 import Foundation
 
 /// drifted-host's daily routine (docs/schedule.md): the weather picture early in the morning, the playlist from
-/// mid-morning, and holiday seasons that mix their own patterns into the playlist and colour the lamp.
-/// Turning the table off at night is left to whatever drives the power switch (Apple Home, say).
+/// mid-morning, holiday seasons that mix their own patterns into the playlist and colour the lamp, and the
+/// table off for the night.
 /// Saved in the state dir as schedule.json; what it has done today is in schedule-state.json.
 struct ScheduleConfig: Codable, Equatable {
     struct Location: Codable, Equatable { var latitude: Double; var longitude: Double }
@@ -66,11 +66,14 @@ struct ScheduleConfig: Codable, Equatable {
     /// Local "HH:mm"; nil skips the step.
     var weatherAt: String? = "04:15"
     var playlistAt: String? = "09:00"
+    /// Local "HH:mm": the table is turned off (the power switch: the ball stops where it is) until the
+    /// morning's first step turns it back on. The lamp is left as it is. Nil: the table runs through the night.
+    var nightAt: String?
     var location: Location?
     var units = Locale.current.measurementSystem == .us ? "fahrenheit" : "celsius"
     var seasons: [Season] = []
 
-    enum CodingKeys: String, CodingKey { case enabled, weatherAt, playlistAt, location, units, seasons }
+    enum CodingKeys: String, CodingKey { case enabled, weatherAt, playlistAt, nightAt, location, units, seasons }
 
     init() {}
 
@@ -80,6 +83,7 @@ struct ScheduleConfig: Codable, Equatable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
         weatherAt = c.contains(.weatherAt) ? try c.decodeIfPresent(String.self, forKey: .weatherAt) : d.weatherAt
         playlistAt = c.contains(.playlistAt) ? try c.decodeIfPresent(String.self, forKey: .playlistAt) : d.playlistAt
+        nightAt = try c.decodeIfPresent(String.self, forKey: .nightAt)
         location = try c.decodeIfPresent(Location.self, forKey: .location)
         units = try c.decodeIfPresent(String.self, forKey: .units) ?? d.units
         seasons = try c.decodeIfPresent([Season].self, forKey: .seasons) ?? []
@@ -90,6 +94,7 @@ struct ScheduleConfig: Codable, Equatable {
         try c.encode(enabled, forKey: .enabled)
         try c.encode(weatherAt, forKey: .weatherAt)     // null, not missing, when a step is off
         try c.encode(playlistAt, forKey: .playlistAt)
+        try c.encode(nightAt, forKey: .nightAt)
         try c.encode(location, forKey: .location)
         try c.encode(units, forKey: .units)
         try c.encode(seasons, forKey: .seasons)
@@ -113,6 +118,11 @@ struct ScheduleConfig: Codable, Equatable {
 
     func playlistMinute(on date: Date) -> Int? { playlistTime(on: date).flatMap(ScheduleRules.parseTime) }
 
+    var nightMinute: Int? { nightAt.flatMap(ScheduleRules.parseTime) }
+
+    /// The first step of `date`'s morning (minutes into the day), which is what ends the night.
+    func morningMinute(on date: Date) -> Int? { [weatherMinute(on: date), playlistMinute(on: date)].compactMap { $0 }.min() }
+
     func activeSeasons(on date: Date) -> [Season] { seasons.filter { $0.contains(date) } }
 
     /// Every id any season lists: with the playlist's ids empty ("every stored pattern"), these are left out
@@ -120,7 +130,7 @@ struct ScheduleConfig: Codable, Equatable {
     var seasonIds: Set<UInt16> { Set(seasons.flatMap(\.ids)) }
 
     func validate() throws {
-        for (key, t) in [("weatherAt", weatherAt), ("playlistAt", playlistAt)] {
+        for (key, t) in [("weatherAt", weatherAt), ("playlistAt", playlistAt), ("nightAt", nightAt)] {
             if let t, ScheduleRules.parseTime(t) == nil { throw HTTPError(400, "\(key) must be HH:mm (24-hour), or null to skip it") }
         }
         if let l = location, !((-90...90).contains(l.latitude) && (-180...180).contains(l.longitude)) {
@@ -167,6 +177,17 @@ public enum ScheduleRules {
         guard base != nil else { return nil }
         let valid = seasonTimes.filter { parseTime($0) != nil }
         return valid.min { parseTime($0)! < parseTime($1)! } ?? base
+    }
+
+    /// The night that minute `m` of the day falls in, for a night that starts at `n` and lasts until the day's
+    /// first morning step (`morning`; with no morning step, six hours): 0 if it began today, -1 if it began
+    /// yesterday, nil outside it. So a host that was asleep or restarting at `nightAt` still stops the table
+    /// when it's back, at any time before the morning.
+    public static func night(minute m: Int, nightAt n: Int, morning: Int?) -> Int? {
+        let end = morning ?? (n + 360) % 1440
+        if n < end { return (n..<end).contains(m) ? 0 : nil }   // a night that starts after midnight
+        if m >= n { return 0 }
+        return m < end ? -1 : nil
     }
 
     /// When the weather step stops retrying (minutes into the day).
@@ -235,6 +256,8 @@ struct ScheduleState: Codable {
     /// The day the routine last turned the table on. Later steps that day leave a table that's been turned
     /// off alone.
     var wokeDay: String?
+    /// The day the last night began on (its `nightAt` side of midnight) whose step ran.
+    var nightDay: String?
     var lastWeather: Weather?
     var lamp: Lamp?
     /// The season whose colours are on the lamp.
@@ -257,17 +280,19 @@ struct ScheduleInput: Decodable {
     var enabled: Bool?
     var weatherAt: String??
     var playlistAt: String??
+    var nightAt: String??
     var location: ScheduleConfig.Location??
     var units: String?
     var seasons: [ScheduleConfig.Season]?
 
-    enum CodingKeys: String, CodingKey { case enabled, weatherAt, playlistAt, location, units, seasons }
+    enum CodingKeys: String, CodingKey { case enabled, weatherAt, playlistAt, nightAt, location, units, seasons }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled)
         if c.contains(.weatherAt) { weatherAt = .some(try c.decodeIfPresent(String.self, forKey: .weatherAt)) }
         if c.contains(.playlistAt) { playlistAt = .some(try c.decodeIfPresent(String.self, forKey: .playlistAt)) }
+        if c.contains(.nightAt) { nightAt = .some(try c.decodeIfPresent(String.self, forKey: .nightAt)) }
         if c.contains(.location) { location = .some(try c.decodeIfPresent(ScheduleConfig.Location.self, forKey: .location)) }
         units = try c.decodeIfPresent(String.self, forKey: .units)
         seasons = try c.decodeIfPresent([ScheduleConfig.Season].self, forKey: .seasons)
@@ -317,6 +342,60 @@ extension Daemon {
                 log("schedule: missed the \(playlistAt!) playlist\(season) by more than 3 hours; skipping it today")
             }
         }
+        if let n = schedule.nightMinute, let began = nightBegan(now), scheduleState.nightDay != began {
+            scheduleState.nightDay = began
+            saveScheduleState()
+            log("schedule: \(schedule.nightAt!) night\(began != today || m - n > 5 ? " (late: the Mac was asleep or the host restarted)" : "")")
+            _ = nightStep()
+        }
+        nightWatch(now: now)
+    }
+
+    /// The day the night that `now` falls in began on; nil when it isn't night (or no night is set).
+    func nightBegan(_ now: Date) -> String? {
+        guard let n = schedule.nightMinute,
+              let offset = ScheduleRules.night(minute: Self.minuteOfDay(now), nightAt: n, morning: schedule.morningMinute(on: now)),
+              let day = Calendar.current.date(byAdding: .day, value: offset, to: now) else { return nil }
+        return Self.dayString(day)
+    }
+
+    // MARK: Night
+
+    /// The night step: the power switch goes off, which stops the ball where it is (the same as POST
+    /// /power/off). The lamp isn't touched. The morning's first step turns the table back on.
+    @discardableResult
+    func nightStep() -> String {
+        if liveRunning { log("schedule: a live session is running; leaving it"); return "a live session is running; left it alone" }
+        guard switches.power else {
+            log("schedule: the table is off already")
+            return "the table is off already"
+        }
+        nightSends = 0
+        nightOff()
+        return "stopped the table for the night; the lamp is left as it is"
+    }
+
+    private func nightOff() {
+        nightSends += 1
+        nightPending = true
+        powerSetBySettings(false)
+        let job = command("night", [Command.power(false)])
+        Task { @MainActor in
+            _ = await self.wait(job, timeout: 900)
+            self.nightPending = false
+            self.nightSentAt = Date()   // what the table reports from here on says whether it took it
+        }
+    }
+
+    /// A night's stop that didn't take (the command was lost, or the table went on by itself): when the table
+    /// reports that it's drawing with the power switch still off, it's stopped again, three times at most.
+    /// Turning the power on, or showing a drawing, is how to run the table at night.
+    func nightWatch(now: Date) {
+        guard !switches.power, !nightPending, nightSends < 4, let began = nightBegan(now), scheduleState.nightDay == began,
+              tableUsable, !liveRunning, !jobRunning, let s = table.tableState, s.status == 1,
+              let at = lastStateAt, at.timeIntervalSince(nightSentAt) > (viaRelayJob ? 0 : 3) else { return }
+        log("schedule: night, but the table is drawing \(s.patternId); stopping it again")
+        nightOff()
     }
 
     // MARK: Weather
@@ -486,13 +565,14 @@ extension Daemon {
         if let v = input.enabled { next.enabled = v }
         if let v = input.weatherAt { next.weatherAt = v }
         if let v = input.playlistAt { next.playlistAt = v }
+        if let v = input.nightAt { next.nightAt = v }
         if let v = input.location { next.location = v }
         if let v = input.units { next.units = v }
         if let v = input.seasons { next.seasons = v }
         try next.validate()
         let now = Date()
         let timingChanged = next.enabled != schedule.enabled || next.weatherTime(on: now) != schedule.weatherTime(on: now)
-            || next.playlistTime(on: now) != schedule.playlistTime(on: now)
+            || next.playlistTime(on: now) != schedule.playlistTime(on: now) || next.nightAt != schedule.nightAt
         schedule = next
         schedule.save(scheduleFile)
         // Turning the routine on (or moving a time) mid-day doesn't run steps whose time has already passed.
@@ -500,9 +580,11 @@ extension Daemon {
             let today = Self.dayString(now), m = Self.minuteOfDay(now)
             if let w = schedule.weatherMinute(on: now), m > w { scheduleState.weatherDay = today }
             if let p = schedule.playlistMinute(on: now), m > p { scheduleState.playlistDay = today }
+            if let began = nightBegan(now) { scheduleState.nightDay = began }
             saveScheduleState()
         }
         log("schedule: \(schedule.enabled ? "on" : "off"); weather \(schedule.weatherAt ?? "off"), playlist \(schedule.playlistAt ?? "off"), "
+            + "night \(schedule.nightAt ?? "off"), "
             + "\(schedule.location == nil ? "no location" : "location set"), \(schedule.units), \(schedule.seasons.count) seasons")
         emit("schedule", scheduleJSON())
     }
@@ -519,7 +601,8 @@ extension Daemon {
             "lampSeason": scheduleState.lampSeason ?? NSNull(),
             "today": ["weather": scheduleWeatherTask != nil ? "running" : scheduleState.weatherDay == today ? "done"
                           : schedule.weatherTime(on: now) == nil ? "off" : "pending",
-                      "playlist": scheduleState.playlistDay == today ? "done" : "pending"],
+                      "playlist": scheduleState.playlistDay == today ? "done" : "pending",
+                      "night": schedule.nightAt == nil ? "off" : scheduleState.nightDay == today ? "done" : "pending"],
         ]
         if let w = scheduleState.lastWeather {
             status["lastWeather"] = ["at": ISO8601DateFormatter().string(from: w.at), "source": w.source, "raw": w.raw,
@@ -543,8 +626,11 @@ extension Daemon {
         case "playlist":
             guard !dryRun else { throw HTTPError(400, "dryRun applies to the weather step only") }
             return ["result": playlistStep()]
+        case "night":
+            guard !dryRun else { throw HTTPError(400, "dryRun applies to the weather step only") }
+            return ["result": nightStep()]
         default:
-            throw HTTPError(400, "step must be weather or playlist")
+            throw HTTPError(400, "step must be weather, playlist or night")
         }
     }
 }

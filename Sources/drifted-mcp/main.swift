@@ -72,11 +72,12 @@ let tools: [[String: Any]] = [
      "inputSchema": schema(["active": ["type": "boolean"], "shuffle": ["type": "boolean"],
                             "ids": ["type": "array", "items": ["type": "integer"], "description": "Pattern ids to play (see list_patterns); [] for all stored patterns"],
                             "onTable": ["type": "boolean", "description": "Keep the shuffle on the table itself (its own playlist, loop on)"]])],
-    ["name": "schedule", "description": "Drifted's daily routine (docs/schedule.md). At weatherAt (local HH:mm, e.g. 04:15) it fetches today's forecast (WeatherKit, else Open-Meteo) and draws the weather picture: that turns the table on, and the playlist holds so the picture stays. At playlistAt (e.g. 09:00) the playlist carries on. Seasons mix their pattern ids into the playlist and put their colours on the lamp from start to end (the user's own lamp colour comes back after). Turning the table off at night is left to whatever drives the power switch. Call with no arguments to read it and today's status; pass fields to change them (seasons replaces the list); run does a step now (dryRun with weather fetches the forecast and builds the picture without drawing).",
+    ["name": "schedule", "description": "Drifted's daily routine (docs/schedule.md). At weatherAt (local HH:mm, e.g. 04:15) it fetches today's forecast (WeatherKit, else Open-Meteo) and draws the weather picture: that turns the table on, and the playlist holds so the picture stays. At playlistAt (e.g. 09:00) the playlist carries on. Seasons mix their pattern ids into the playlist and put their colours on the lamp from start to end (the user's own lamp colour comes back after). At nightAt (e.g. 23:30) the table is turned off (the power switch: the ball stops where it is, the lamp stays as it is) until the morning's first step turns it back on. Call with no arguments to read it and today's status; pass fields to change them (seasons replaces the list); run does a step now (dryRun with weather fetches the forecast and builds the picture without drawing).",
      "inputSchema": schema([
         "enabled": ["type": "boolean"],
         "weatherAt": ["type": ["string", "null"], "description": "Local time HH:mm for the weather picture; null skips it"],
         "playlistAt": ["type": ["string", "null"], "description": "Local time HH:mm the playlist carries on; null skips it"],
+        "nightAt": ["type": ["string", "null"], "description": "Local time HH:mm the table is turned off for the night (power switch off: the ball stops at once; the lamp isn't touched) until the morning's weather or playlist step; null lets the table run through the night"],
         "location": ["type": "object", "properties": ["latitude": ["type": "number"], "longitude": ["type": "number"]],
                      "description": "Where the forecast is for. Fixed coordinates; no Location Services"],
         "units": ["type": "string", "enum": ["fahrenheit", "celsius"]],
@@ -91,7 +92,7 @@ let tools: [[String: Any]] = [
                         "playlistAt": ["type": "string", "description": "HH:mm: on the season's days the playlist step runs at this time instead (e.g. 06:00)"],
                         "weather": ["type": "boolean", "description": "false skips the morning weather picture on the season's days (default true)"],
                     ]]],
-        "run": ["type": "string", "enum": ["weather", "playlist"], "description": "Do this step now"],
+        "run": ["type": "string", "enum": ["weather", "playlist", "night"], "description": "Do this step now"],
         "dryRun": ["type": "boolean", "description": "With run=weather: fetch and build, don't draw"],
      ])],
     ["name": "settings", "description": "Lights and modes. color '#rrggbb' sets a fixed colour; brightness and speed are 0-1; shifting cycles the palette; random plays random stored patterns when idle; rotation (degrees counter-clockwise, saved) turns every drawing so pictures stand upright for the viewer.",
@@ -182,7 +183,7 @@ func run(_ name: String, _ a: [String: Any]) async throws -> [[String: Any]] {
         if let step = a["run"] as? String {
             return try text(try await call("POST", "/schedule/run", json: ["step": step, "dryRun": a["dryRun"] as? Bool ?? false]))
         }
-        let body = a.filter { ["enabled", "weatherAt", "playlistAt", "location", "units", "seasons"].contains($0.key) }
+        let body = a.filter { ["enabled", "weatherAt", "playlistAt", "nightAt", "location", "units", "seasons"].contains($0.key) }
         if body.isEmpty { return try text(try await call("GET", "/schedule")) }
         return try text(try await call("PUT", "/schedule", json: body))
     case "settings": return try text(try await call("PUT", "/settings", json: a))

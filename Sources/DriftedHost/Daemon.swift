@@ -65,6 +65,10 @@ public final class Daemon {
     var lampJudgedAt: Date?
     var lampResends = 0
     var lampResentAt = Date.distantPast
+    // The night step's power off (Schedule.swift): how often it was sent this night, and when the last one ended.
+    var nightSends = 0
+    var nightPending = false
+    var nightSentAt = Date.distantPast
     private var reportedAlarms: Set<UInt16> = []
     private var lastStateKey = ""
     private var lastProgressEvent = Date.distantPast

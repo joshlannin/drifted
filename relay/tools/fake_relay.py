@@ -36,6 +36,8 @@ Faults: --faults FILE names a JSON file, read again whenever it changes. Each en
   {"lampDefault": true}       the table lost its lamp setting: on the next link it shows its stock colour, c0
   {"lampSet": "c2"}           a palette colour picked somewhere else (the HoMedics app) shows on the next link
   {"ignoreLamp": 2}           the table confirms the next 2 colour commands (0x14/15, 0x14/13) and does nothing
+  {"ignorePower": 1}          the table confirms the next power off (0x14/16) and does nothing
+  {"drawSeconds": 900}        how long a pattern takes to draw, instead of --draw-seconds
   {"stuck": true}             the table is half-way through an old init dump: it repeats 0x36/1 on every link
                               and never asks for a handshake, until something answers it
   {"dropLinkAtPage": 5}       the relay loses the table for 2 s when page 5 arrives
@@ -214,6 +216,9 @@ class FakeTable:
         self.current_playlist = ""
         self.random = False
         self.loop = False
+        # Power off (0x14/16 false) pauses a drawing: the pattern stays, status 0, progress frozen. Here the next
+        # play starts afresh; the real table needs coaxing first (docs/failure-modes.md), which isn't modelled.
+        self.paused = None
         self.empty_missing = False
         # False: ask for a handshake (0x50/1) only once per link, never again after a session reset. The docs
         # suggest the table does re-ask; this checks the relay's fallback (relink after 8 s) if it doesn't.
@@ -333,8 +338,10 @@ class FakeTable:
 
     def state_packet(self, now):
         progress, status = 0, 0
-        if self.pattern and self.drawing_since is not None:
-            f = (now - self.drawing_since) / self.draw_seconds
+        if self.paused is not None:
+            progress = self.paused
+        elif self.pattern and self.drawing_since is not None:
+            f = (now - self.drawing_since) / self.draw_time()
             if f >= 1:
                 self.drawing_since = None
                 self.stats.note(f"table: finished pattern {self.pattern}")
@@ -488,6 +495,7 @@ class FakeTable:
                 self.current_playlist = name
                 self.pattern = self.playlists[name][0]
                 self.drawing_since = time.monotonic()
+                self.set_paused(None)
                 self.stats.d["plays"].append(self.pattern)
                 self.stats.note(f"table: playlist {name} selected; drawing {self.pattern}")
             return
@@ -508,6 +516,7 @@ class FakeTable:
             if pid in self.stored:
                 self.pattern = pid
                 self.drawing_since = time.monotonic()
+                self.set_paused(None)
                 self.stats.d["plays"].append(pid)
                 self.stats.note(f"table: drawing pattern {pid}")
             return
@@ -519,9 +528,25 @@ class FakeTable:
                 if name in self.palette:
                     self.lamp = name
             self.note_lamp()
+        if cmd == 0x14 and action == 16 and len(d) >= 2 and not d[1]:
+            if self.faults.count("ignorePower"):
+                self.stats.note("table: ignoring a power off (fault)")
+            elif self.pattern and self.drawing_since is not None:
+                f = (time.monotonic() - self.drawing_since) / self.draw_time()
+                if f < 1:
+                    self.drawing_since = None
+                    self.set_paused(int(f * 10000))
+                    self.stats.note(f"table: power off; pattern {self.pattern} paused")
         # Everything else (settings, play/pause, power, …): a bare ConfirmData.
         self.stats.d["settings"] = (self.stats.d.get("settings", []) + [f"{cmd:02x}/{action}"])[-40:]
         self.send(CONFIRM)
+
+    def draw_time(self):
+        return self.faults.load().get("drawSeconds") or self.draw_seconds
+
+    def set_paused(self, progress):
+        self.paused = progress
+        self.stats.d["paused"] = progress is not None
 
     def playlist_packets(self):
         lists = b"".join(s(name) + u16_array(ids) for name, ids in self.playlists.items())
