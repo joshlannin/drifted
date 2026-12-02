@@ -14,7 +14,8 @@
     clear_night   a crescent moon and three small stars
 
 partlycloudy, fog, heavy_rain, thunderstorm, sleet, hail and clear_night are from afcragg78's
-Home Assistant integration (https://github.com/afcragg78/ha-homedics-drift), MIT licensed.
+Home Assistant integration (https://github.com/afcragg78/ha-homedics-drift), MIT licensed. So is
+the routing that takes rows and moves round a finished shape instead of across it (its v1.4.6).
 
 Shapes and the temperature sit on swept, smooth sand; everything else is textured. Background
 lines flow around each shape instead of through it, which is what outlines the shape. The ball
@@ -22,7 +23,8 @@ never lifts, so the picture is one path, drawn in this order:
 
 1. each shape: a tight spiral that sweeps it smooth, its outline (twice), then its detail;
 2. the background, row by row. The rows also wipe out the moves between shapes, as long as those
-   moves cross them, so shapes are ordered to make that happen;
+   moves cross them, so shapes are ordered to make that happen. Nothing wipes a move out of a
+   shape that's already drawn, so rows and moves never cross one: they go round its outline;
 3. the temperature panel across the top: swept smooth, then bold digits, each drawn three times
    side by side so it stands out from the sweep lines around it.
 
@@ -43,6 +45,9 @@ import math
 STEP = 0.01     # path sampling, in table radii
 RIM = 0.96      # background rows reach this far out
 BALL = 0.07     # groove width
+CLEAR = 0.0     # rows and moves keep this far outside each shape's outline (0: they run along it)
+EPS = 1e-6      # a point this close to an outline counts as on it
+HOP = 0.22      # longest straight move from one shape's outline to another's on a way round several
 SWEEP = 0.05    # spacing of the sweep rows above the number
 SHAPE_SWEEP = 0.04  # spacing of the spiral that sweeps each shape smooth
 
@@ -84,26 +89,19 @@ class Shape:
         self.detail = detail or (lambda phi: [])     # drawn after sweeping; starts and ends at edge(phi)
         self.rmax = max(radius(2 * math.pi * i / 720) for i in range(720))
 
-    def edge(self, phi, scale=1.0):
-        return polar(self.c, scale * self.radius(phi), phi)
+    def edge(self, phi, scale=1.0, pad=0.0):
+        return polar(self.c, scale * self.radius(phi) + pad, phi)
 
     def angle(self, p):
         return math.atan2(p[1] - self.c[1], p[0] - self.c[0])
 
-    def contains(self, p):
+    def contains(self, p, pad=0.0):
         d = math.dist(p, self.c)
-        return d < self.rmax and d < self.radius(self.angle(p))
+        return d < self.rmax + pad and d < self.radius(self.angle(p)) + pad
 
-    def walk(self, phi0, delta):
-        n = max(2, int(abs(delta) * self.rmax / STEP))
-        return [self.edge(phi0 + delta * i / n) for i in range(1, n + 1)]
-
-    def around(self, a, b):
-        """Edge points from where a row enters (a) to where it leaves (b), on the row's side."""
-        phi_a, phi_b = self.angle(a), self.angle(b)
-        ccw = cross((b[0] - a[0], b[1] - a[1]), (self.c[0] - a[0], self.c[1] - a[1])) > 0
-        delta = (phi_b - phi_a) % (2 * math.pi)
-        return self.walk(phi_a, delta if ccw else delta - 2 * math.pi)
+    def walk(self, phi0, delta, pad=0.0):
+        n = max(2, int(abs(delta) * (self.rmax + pad) / STEP))
+        return [self.edge(phi0 + delta * i / n, pad=pad) for i in range(1, n + 1)]
 
     def draw(self, toward):
         """Sweep smooth from the centre out, trace the outline twice (once just inside it) so the
@@ -266,8 +264,11 @@ def pebble(c, r):
     return Shape(c, lambda phi: r)
 
 
-def bank(c, w, h, waves=3.0, phase=0.0):
-    """A flat bank of mist: a wide, low ellipse with a wavy edge."""
+def bank(c, w, h, waves=3, phase=0.0):
+    """A flat bank of mist: a wide, low ellipse with a wavy edge. `waves` is taken to the nearest
+    whole number: with a part wave the edge doesn't meet itself on the left, and rows cut in there."""
+    waves = max(1, round(waves))
+
     def radius(phi):
         a, b = w / 2, h / 2
         return a * b / math.hypot(b * math.cos(phi), a * math.sin(phi)) * (1 + 0.12 * math.sin(waves * phi + phase))
@@ -318,19 +319,195 @@ class Frame:
         right, left = rim(lo, hi), rim(math.pi - hi, math.pi - lo)
         return right + line(right[-1], left[0])[1:] + left[1:] + line(left[-1], right[0])[1:-1]
 
-    def link(self, a, b):
+    def link(self, a, b, shapes=()):
         """Points from a to b: along the edge (the short way) when both are on or just inside it,
-        round the rim when both are on it, else straight."""
+        round the rim when both are on it, else straight. Never through a shape: if that way
+        crosses one, the way round it instead."""
+        keep = clearances(a, b, shapes)
         c = self.contour
         i, j = nearest(c, a), nearest(c, b)
         if math.dist(c[i], a) <= 0.03 and math.dist(c[j], b) <= 0.1:
             n = len(c)
             fwd = [c[(i + k) % n] for k in range((j - i) % n + 1)]
             back = [c[(i - k) % n] for k in range((i - j) % n + 1)]
-            return min(fwd, back, key=len) + [b]
+            way = min(fwd, back, key=len) + [b]
+            if not any(blocked(p, shapes, keep) for p in way):
+                return way
         if abs(math.hypot(*a) - RIM) < 0.03 and abs(math.hypot(*b) - RIM) < 0.03:
-            return rim_arc(a, b)
+            way = rim_arc(a, b)
+            if not any(blocked(p, shapes, keep) for p in way):
+                return way
+        return route(a, b, shapes)
+
+
+# ---------------------------------------------------------------------------------------------
+# Ways round the shapes. Once a shape is drawn nothing sweeps it again, so a move across it stays
+# in the picture. Rows and moves go round instead. The routing follows afcragg78's Home Assistant
+# integration (v1.4.6), which also keeps them CLEAR = 0.035 (half a groove) outside each outline.
+# Here CLEAR is 0, so they run along the outline itself, where the groove is already: at 0.035
+# small shapes stand out a little more on the sand twin, but shapes closer together than twice
+# that (heavy rain's drops) close up into a wall that every row has to go round.
+
+def clearances(a, b, shapes, pad=CLEAR):
+    """How far a move from a to b keeps from each shape: `pad`, but only out of its inside if the
+    move starts or ends closer to it than that (on its outline, say)."""
+    return [0.0 if s.contains(a, pad - EPS) or s.contains(b, pad - EPS) else pad for s in shapes]
+
+
+def blocked(p, shapes, keep=None):
+    """True if p is inside a shape, or closer to it than the move may come."""
+    return any(s.contains(p, (CLEAR if keep is None else keep[i]) - EPS) for i, s in enumerate(shapes))
+
+
+def clear(a, b, shapes, pad=CLEAR):
+    """True if the straight move from a to b stays outside every shape."""
+    keep = clearances(a, b, shapes, pad)
+    n = max(1, math.ceil(math.dist(a, b) / STEP))
+    return not any(blocked((a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n), shapes, keep)
+                   for i in range(1, n))
+
+
+def skirt(s, a, b, shapes, pad=CLEAR, ccw=None):
+    """From a round shape s's outline to b: to the outline along a radius, round it (counter-
+    clockwise or not; by default whichever is shorter) and off along a radius. Without a, with b.
+    None if another shape is in the way."""
+    others = [t for t in shapes if t is not s]
+    phi_a, phi_b = s.angle(a), s.angle(b)
+    span = (phi_b - phi_a) % (2 * math.pi)
+    best = None
+    for delta in ((span, span - 2 * math.pi) if ccw is None else (span if ccw else span - 2 * math.pi,)):
+        pts = s.walk(phi_a, delta, pad)
+        on = s.edge(phi_a, pad=pad)
+        head = line(a, on)[1:] if math.dist(a, on) > 1.5 * STEP else []
+        tail = line(pts[-1], b)[1:] if math.dist(pts[-1], b) > 1.5 * STEP else [b]
+        if any(blocked(p, others, [pad] * len(others)) for p in pts):
+            continue
+        if (head and not clear(a, on, others, pad)) or (len(tail) > 1 and not clear(pts[-1], b, others, pad)):
+            continue
+        way = head + pts + tail
+        if best is None or length(way) < length(best) - 1e-9:
+            best = way
+    return best
+
+
+def thread(a, b, shapes, pad=CLEAR, samples=32):
+    """The shortest way from a to b (without a, with b) along the shapes' outlines and the rim,
+    with straight moves between them where those are clear. None if there's no way."""
+    nodes, edges = [a, b], [[], []]
+
+    def add(p):
+        nodes.append(p)
+        edges.append([])
+        return len(nodes) - 1
+
+    def join(i, j, pts):  # pts lead from nodes[i] (not included) to nodes[j] (included)
+        cost = length([nodes[i]] + pts)
+        edges[i].append((j, cost, pts))
+        edges[j].append((i, cost, pts[-2::-1] + [nodes[i]]))
+
+    def free(pts, but=None):
+        return not any(t.contains(p, pad - EPS) for p in pts for t in shapes if t is not but)
+
+    rings = []
+    for s in shapes:
+        others = [t for t in shapes if t is not s]
+        # Stops round the outline: evenly spaced, plus where a and b reach it along a radius.
+        stops = [(2 * math.pi * k / samples, None) for k in range(samples)]
+        for end in (0, 1):
+            p = nodes[end]
+            if s.contains(p, -EPS):
+                continue
+            phi = s.angle(p) % (2 * math.pi)
+            on = s.edge(phi, pad=pad)
+            if free([on], s) and clear(p, on, others, pad):
+                stops.insert(sum(1 for angle, _ in stops if angle <= phi), (phi, end))
+        ids = []
+        for angle, end in stops:
+            p = s.edge(angle, pad=pad)
+            ids.append(add(p) if free([p], s) else None)
+            if end is not None:
+                join(end, ids[-1], line(nodes[end], p)[1:])
+        for k in range(len(stops)):
+            i, j = ids[k], ids[(k + 1) % len(stops)]
+            if i is None or j is None:
+                continue
+            delta = (stops[(k + 1) % len(stops)][0] - stops[k][0]) % (2 * math.pi)
+            arc = s.walk(stops[k][0], delta, pad)[:-1] + [nodes[j]]
+            if free(arc, s):
+                join(i, j, arc)
+        rings.append([i for i in ids if i is not None])
+
+    rim = []
+    for k in range(samples):
+        p = polar((0, 0), RIM, 2 * math.pi * k / samples)
+        rim.append(add(p) if free([p]) else None)
+    for k in range(samples):
+        i, j = rim[k], rim[(k + 1) % samples]
+        if i is not None and j is not None:
+            arc = rim_arc(nodes[i], nodes[j])
+            if free(arc):
+                join(i, j, arc)
+    for end in (0, 1):
+        for i in rim:
+            if i is not None and clear(nodes[end], nodes[i], shapes, pad):
+                join(end, i, line(nodes[end], nodes[i])[1:])
+    for u in range(len(rings)):       # from one outline straight across to another close by
+        for v in range(u + 1, len(rings)):
+            for i in rings[u]:
+                for j in rings[v]:
+                    if math.dist(nodes[i], nodes[j]) < HOP and clear(nodes[i], nodes[j], shapes, pad):
+                        join(i, j, line(nodes[i], nodes[j])[1:])
+
+    # Dijkstra. Ways of the same length to within rounding (mirror images, in a symmetric
+    # picture) count as equal, and the first found wins, so every port takes the same one.
+    n = len(nodes)
+    best, back, done = [math.inf] * n, [None] * n, [False] * n
+    best[0] = 0.0
+    while True:
+        i = None
+        for k in range(n):
+            if not done[k] and best[k] < math.inf and (i is None or best[k] < best[i] - 1e-9):
+                i = k
+        if i is None:
+            return None
+        if i == 1:
+            break
+        done[i] = True
+        for j, cost, pts in edges[i]:
+            if not done[j] and best[i] + cost < best[j] - 1e-9:
+                best[j], back[j] = best[i] + cost, (i, pts)
+    legs, at = [], 1
+    while at != 0:
+        at, pts = back[at]
+        legs.append(pts)
+    return [p for pts in legs[::-1] for p in pts]
+
+
+def route(a, b, shapes, pad=CLEAR):
+    """Points from a to b (without a) that stay outside every shape: straight if that's clear,
+    else round the one shape in the way, else the shortest way along outlines and the rim."""
+    if clear(a, b, shapes, pad):
         return line(a, b)[1:]
+    hits = [s for s in shapes if not clear(a, b, [s], pad)]
+    if len(hits) == 1:
+        way = skirt(hits[0], a, b, shapes, pad)
+        if way:
+            return way
+    return thread(a, b, shapes, pad) or line(a, b)[1:]
+
+
+def detour(a, b, shapes):
+    """Where a row runs into shapes between a and b: round the shape on the row's own side of it,
+    so rows above a shape pass over it and rows below pass under. Shapes that touch are rounded
+    as one."""
+    hits = [s for s in shapes if not clear(a, b, [s])]
+    if len(hits) == 1:
+        s = hits[0]
+        ccw = cross((b[0] - a[0], b[1] - a[1]), (s.c[0] - a[0], s.c[1] - a[1])) > 0
+        way = skirt(s, a, b, shapes, ccw=ccw)
+        if way:
+            return way
+    return route(a, b, shapes)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -365,24 +542,25 @@ def flow(row, closed, shapes, frame):
     """Split a row into runs inside the frame; where it crosses a shape, go round the edge instead."""
     if closed:
         out = next((i for i, p in enumerate(row) if not frame.contains(p)), None)
-        if out is None:
-            return [row]
+        if out is None:  # a ring that stays in the frame: open it somewhere clear of the shapes
+            out = next((i for i, p in enumerate(row) if not blocked(p, shapes)), None)
+            if out is None:
+                return []
         row = row[out:] + row[1:out + 1]
-    runs, run, inside = [], [], None
+    runs, run, inside = [], [], False
     for p in row:
         if not frame.contains(p):
             if run:
                 runs.append(run)
-            run, inside = [], None
-            continue
-        hit = next((s for s in shapes if s.contains(p)), None)
-        if inside is None and hit is not None:
-            inside = (hit, run[-1] if run else p)
-        elif inside is not None and hit is not inside[0]:
-            run += inside[0].around(inside[1], p)
-            inside = None
-        if inside is None:
+            run, inside = [], False
+        elif blocked(p, shapes):
+            inside = True       # run[-1], if there is one, is where the row came in
+        elif inside and run:
+            run += detour(run[-1], p, shapes)
+            inside = False
+        else:
             run.append(p)
+            inside = False
     if run:
         runs.append(run)
     return runs
@@ -400,7 +578,7 @@ def background(path, rows, shapes, frame):
         elif math.dist(here, runs[-1][-1]) < math.dist(here, runs[0][0]):
             runs = [r[::-1] for r in runs[::-1]]
         for r in runs:
-            path += frame.link(path[-1], r[0]) + r
+            path += frame.link(path[-1], r[0], shapes) + r
     return path
 
 
@@ -619,8 +797,8 @@ def scene(name):
             (parallel_rows(0, 0.09, lambda s, k: 0.01 * math.sin(2.2 * s + 0.3 * k)), Frame(lo=base))]
     if name == "fog":
         # Flat wavy banks, stacked, with close mist lines flowing round them.
-        banks = [bank((0.04, -0.24), 0.9, 0.15, 2.4, 0.3), bank((-0.1, -0.46), 0.62, 0.14, 2.8, 1.2),
-                 bank((0.02, -0.68), 0.98, 0.15, 2.2, 2.1)]
+        banks = [bank((0.04, -0.24), 0.9, 0.15, 2, 0.3), bank((-0.1, -0.46), 0.62, 0.14, 3, 1.2),
+                 bank((0.02, -0.68), 0.98, 0.15, 2, 2.1)]
         return banks, [(parallel_rows(0, 0.058, lambda s, k: 0.026 * math.sin(3.3 * s + 0.55 * k)), Frame())]
     if name == "clear_night":
         stars = [sun((0.42, -0.24), 0.09, 0.22, rays=5, disc=0.04),
@@ -641,36 +819,42 @@ def build(condition, value):
     for i, s in enumerate(shapes):
         nxt = shapes[i + 1].c if i + 1 < len(shapes) else rows[0][0][0]
         if path:
-            path += transit(path[-1], s.c, rows)
+            path += transit(path[-1], s.c, rows, shapes[:i])
         path += s.draw(nxt)
     row, closed = rows[0]
     if not closed:
-        path += out_to_rim(path[-1], row)
+        path += out_to_rim(path[-1], row, shapes)
     for rows, frame in passes:
         path = background(path, rows, shapes, frame)
     text, cap = panel(value)
     return path + rim_arc(path[-1], text[0]) + text, cap
 
 
-def transit(a, b, rows):
-    """A move between shapes that the background will wipe out: square across the rows onto the
-    nearest one, along it (the row is drawn right over it later), then square across again."""
+def transit(a, b, rows, drawn):
+    """A move to the next shape's centre that the background will wipe out: square across the rows
+    onto the nearest one, along it (the row is drawn right over it later), then square across
+    again. The background can't wipe it out of a shape that's already drawn, so if it would cross
+    one, take the next nearest row that keeps clear, or failing that go round the shape. (Shapes
+    still to come are swept when they're drawn.)"""
     row, closed = rows[0]
     if closed:
-        return line(a, b)[1:]
+        return route(a, b, drawn)
     d = (row[-1][0] - row[0][0], row[-1][1] - row[0][1])
     n = (-d[1] / math.hypot(*d), d[0] / math.hypot(*d))
     across = lambda p: p[0] * n[0] + p[1] * n[1]
     mid = (across(a) + across(b)) / 2
-    t = min((across(r[len(r) // 2]) for r, _ in rows), key=lambda o: abs(o - mid))
-    a1 = (a[0] + (t - across(a)) * n[0], a[1] + (t - across(a)) * n[1])
-    b1 = (b[0] + (t - across(b)) * n[0], b[1] + (t - across(b)) * n[1])
-    return line(a, a1)[1:] + line(a1, b1)[1:] + line(b1, b)[1:]
+    for t in sorted((across(r[len(r) // 2]) for r, _ in rows), key=lambda o: abs(o - mid)):
+        a1 = (a[0] + (t - across(a)) * n[0], a[1] + (t - across(a)) * n[1])
+        b1 = (b[0] + (t - across(b)) * n[0], b[1] + (t - across(b)) * n[1])
+        if (not blocked(a1, drawn, [0.0] * len(drawn)) and not blocked(b1, drawn, [0.0] * len(drawn))
+                and clear(a, a1, drawn) and clear(a1, b1, drawn) and clear(b1, b, drawn)):
+            return line(a, a1)[1:] + line(a1, b1)[1:] + line(b1, b)[1:]
+    return route(a, b, drawn)
 
 
-def out_to_rim(a, row):
+def out_to_rim(a, row, shapes):
     """From the last shape straight out to the rim, square to the background rows (so they wipe
-    the move out) and toward the side where the first row is."""
+    the move out) and toward the side where the first row is; round any shape in the way."""
     d = (row[-1][0] - row[0][0], row[-1][1] - row[0][1])
     n = math.hypot(*d)
     normal = (-d[1] / n, d[0] / n)
@@ -679,7 +863,7 @@ def out_to_rim(a, row):
     u = (sign * normal[0], sign * normal[1])
     b = a[0] * u[0] + a[1] * u[1]                     # solve |a + t u| = RIM for t > 0
     t = -b + math.sqrt(b * b - (a[0] ** 2 + a[1] ** 2 - RIM ** 2))
-    return line(a, (a[0] + t * u[0], a[1] + t * u[1]))[1:]
+    return route(a, (a[0] + t * u[0], a[1] + t * u[1]), shapes)
 
 
 # ---------------------------------------------------------------------------------------------

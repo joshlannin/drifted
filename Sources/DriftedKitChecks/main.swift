@@ -194,10 +194,12 @@ check("weatherPictureMatchesWeatherPy") {
     // last point). The Swift port must keep drawing the same picture.
     let golden: [(WeatherPicture.Condition, Int, Int, Double, (Double, Double))] = [
         (.sunny, 72, 12787, 94.25203, (0.302041, 0.57657)),
-        (.partlycloudy, 54, 16074, 108.713627, (0.306441, 0.57657)),
+        (.partlycloudy, 54, 16660, 111.864399, (0.306441, 0.57657)),
         (.snow, -12, 15438, 105.765237, (0.382791, 0.50657)),
-        (.thunderstorm, 88, 15197, 100.476844, (0.302041, 0.57657)),
-        (.hail, 147, 15681, 93.396647, (0.407791, 0.48657)),
+        (.thunderstorm, 88, 15265, 100.633341, (0.302041, 0.57657)),
+        (.hail, 147, 15698, 93.558013, (0.407791, 0.48657)),
+        (.fog, 45, 19579, 113.994526, (0.306441, 0.57657)),
+        (.clearNight, 100, 18122, 111.365475, (0.404291, 0.48657)),
     ]
     for (c, t, n, length, last) in golden {
         let p = WeatherPicture.path(c, temperature: t)

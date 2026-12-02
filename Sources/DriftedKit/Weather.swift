@@ -4,7 +4,8 @@ import Foundation
 /// the day's conditions under the forecast high in big digits. See weather.py for how the picture is built
 /// (shapes swept smooth and outlined, background rows flowing round them, then the temperature panel).
 /// partlycloudy, fog, heavyRain, thunderstorm, sleet, hail and clearNight are from afcragg78's Home
-/// Assistant integration (https://github.com/afcragg78/ha-homedics-drift), MIT licensed.
+/// Assistant integration (https://github.com/afcragg78/ha-homedics-drift), MIT licensed. So is the routing
+/// that takes rows and moves round a finished shape instead of across it (its v1.4.6).
 ///
 /// Arithmetic follows the Python (its float `%`, `round`, `int` and `sum`), so the points match it to
 /// rounding error. If you change one, change both.
@@ -76,6 +77,9 @@ public enum WeatherPicture {
 private let STEP = 0.01
 private let RIM = 0.96
 private let BALL = 0.07
+private let CLEAR = 0.0
+private let EPS = 1e-6
+private let HOP = 0.22
 private let SWEEP = 0.05
 private let SHAPE_SWEEP = 0.04
 private let PANEL_Y = 0.12
@@ -148,25 +152,17 @@ private final class Shape {
         rmax = (0..<720).map { radius(2 * Double.pi * Double($0) / 720) }.max()!
     }
 
-    func edge(_ phi: Double, _ scale: Double = 1) -> V { polar(c, scale * radius(phi), phi) }
+    func edge(_ phi: Double, _ scale: Double = 1, pad: Double = 0) -> V { polar(c, scale * radius(phi) + pad, phi) }
     func angle(_ p: V) -> Double { atan2(p.y - c.y, p.x - c.x) }
 
-    func contains(_ p: V) -> Bool {
+    func contains(_ p: V, _ pad: Double = 0) -> Bool {
         let d = dist(p, c)
-        return d < rmax && d < radius(angle(p))
+        return d < rmax + pad && d < radius(angle(p)) + pad
     }
 
-    func walk(_ phi0: Double, _ delta: Double) -> [V] {
-        let n = max(2, Int(abs(delta) * rmax / STEP))
-        return (1...n).map { edge(phi0 + delta * Double($0) / Double(n)) }
-    }
-
-    /// Edge points from where a row enters (a) to where it leaves (b), on the row's side.
-    func around(_ a: V, _ b: V) -> [V] {
-        let phiA = angle(a), phiB = angle(b)
-        let ccw = cross(V(b.x - a.x, b.y - a.y), V(c.x - a.x, c.y - a.y)) > 0
-        let delta = pymod(phiB - phiA, TAU)
-        return walk(phiA, ccw ? delta : delta - TAU)
+    func walk(_ phi0: Double, _ delta: Double, _ pad: Double = 0) -> [V] {
+        let n = max(2, Int(abs(delta) * (rmax + pad) / STEP))
+        return (1...n).map { edge(phi0 + delta * Double($0) / Double(n), pad: pad) }
     }
 
     /// Sweep smooth from the centre out, trace the outline twice, then the detail. Ends on the edge.
@@ -304,8 +300,10 @@ private func sunBehind(_ c: V, _ cover: Shape, rIn: Double = 0.15, rOut: Double 
 
 private func pebble(_ c: V, _ r: Double) -> Shape { Shape(c) { _ in r } }
 
-private func bank(_ c: V, _ w: Double, _ h: Double, _ waves: Double = 3.0, _ phase: Double = 0.0) -> Shape {
-    Shape(c) { phi in
+/// A flat bank of mist. `waves` is taken to the nearest whole number, so the edge meets itself on the left.
+private func bank(_ c: V, _ w: Double, _ h: Double, _ waves: Double = 3, _ phase: Double = 0.0) -> Shape {
+    let waves = max(1, pyround(waves))
+    return Shape(c) { phi in
         let a = w / 2, b = h / 2
         return a * b / hypot(b * cos(phi), a * sin(phi)) * (1 + 0.12 * sin(waves * phi + phase))
     }
@@ -357,19 +355,195 @@ private struct Frame {
     func contains(_ p: V) -> Bool { norm(p) <= RIM && lo <= p.y && p.y < hi }
 
     /// Along the edge (the short way) when both ends are on or just inside it, round the rim when both
-    /// are on it, else straight.
-    func link(_ a: V, _ b: V) -> [V] {
+    /// are on it, else straight. Never through a shape: if that way crosses one, the way round it instead.
+    func link(_ a: V, _ b: V, _ shapes: [Shape] = []) -> [V] {
+        let keep = clearances(a, b, shapes)
         let c = contour
         let i = nearest(c, a), j = nearest(c, b)
         if dist(c[i], a) <= 0.03 && dist(c[j], b) <= 0.1 {
             let n = c.count
             let fwd = (0...imod(j - i, n)).map { c[imod(i + $0, n)] }
             let back = (0...imod(i - j, n)).map { c[imod(i - $0, n)] }
-            return (back.count < fwd.count ? back : fwd) + [b]
+            let way = (back.count < fwd.count ? back : fwd) + [b]
+            if !way.contains(where: { blocked($0, shapes, keep) }) { return way }
         }
-        if abs(norm(a) - RIM) < 0.03 && abs(norm(b) - RIM) < 0.03 { return rimArc(a, b) }
-        return Array(line(a, b).dropFirst())
+        if abs(norm(a) - RIM) < 0.03 && abs(norm(b) - RIM) < 0.03 {
+            let way = rimArc(a, b)
+            if !way.contains(where: { blocked($0, shapes, keep) }) { return way }
+        }
+        return route(a, b, shapes)
     }
+}
+
+// MARK: Ways round the shapes
+// Once a shape is drawn nothing sweeps it again, so a move across it stays in the picture. Rows and moves go
+// round instead. The routing follows afcragg78's Home Assistant integration (v1.4.6). CLEAR is 0 here, so they
+// run along the outline itself; weather.py says why.
+
+/// How far a move from a to b keeps from each shape: `pad`, but only out of its inside if the move starts or
+/// ends closer to it than that.
+private func clearances(_ a: V, _ b: V, _ shapes: [Shape], _ pad: Double = CLEAR) -> [Double] {
+    shapes.map { $0.contains(a, pad - EPS) || $0.contains(b, pad - EPS) ? 0.0 : pad }
+}
+
+/// True if p is inside a shape, or closer to it than the move may come.
+private func blocked(_ p: V, _ shapes: [Shape], _ keep: [Double]? = nil) -> Bool {
+    for (i, s) in shapes.enumerated() where s.contains(p, (keep?[i] ?? CLEAR) - EPS) { return true }
+    return false
+}
+
+/// True if the straight move from a to b stays outside every shape.
+private func clear(_ a: V, _ b: V, _ shapes: [Shape], _ pad: Double = CLEAR) -> Bool {
+    let keep = clearances(a, b, shapes, pad)
+    let n = max(1, Int((dist(a, b) / STEP).rounded(.up)))
+    for i in 1..<max(n, 1) where blocked(V(a.x + (b.x - a.x) * Double(i) / Double(n), a.y + (b.y - a.y) * Double(i) / Double(n)), shapes, keep) {
+        return false
+    }
+    return true
+}
+
+/// From a round shape s's outline to b: to the outline along a radius, round it (counter-clockwise or not; by
+/// default whichever is shorter) and off along a radius. Without a, with b. Nil if another shape is in the way.
+private func skirt(_ s: Shape, _ a: V, _ b: V, _ shapes: [Shape], _ pad: Double = CLEAR, ccw: Bool? = nil) -> [V]? {
+    let others = shapes.filter { $0 !== s }
+    let phiA = s.angle(a), phiB = s.angle(b)
+    let span = pymod(phiB - phiA, TAU)
+    var best: [V]?
+    for delta in (ccw.map { [$0 ? span : span - TAU] } ?? [span, span - TAU]) {
+        let pts = s.walk(phiA, delta, pad)
+        let on = s.edge(phiA, pad: pad)
+        let head = dist(a, on) > 1.5 * STEP ? Array(line(a, on).dropFirst()) : []
+        let tail = dist(pts.last!, b) > 1.5 * STEP ? Array(line(pts.last!, b).dropFirst()) : [b]
+        if pts.contains(where: { blocked($0, others, Array(repeating: pad, count: others.count)) }) { continue }
+        if (!head.isEmpty && !clear(a, on, others, pad)) || (tail.count > 1 && !clear(pts.last!, b, others, pad)) { continue }
+        let way = head + pts + tail
+        if best == nil || length(way) < length(best!) - 1e-9 { best = way }
+    }
+    return best
+}
+
+/// The shortest way from a to b (without a, with b) along the shapes' outlines and the rim, with straight moves
+/// between them where those are clear. Nil if there's no way.
+private func thread(_ a: V, _ b: V, _ shapes: [Shape], _ pad: Double = CLEAR, samples: Int = 32) -> [V]? {
+    var nodes = [a, b]
+    var edges: [[(to: Int, cost: Double, pts: [V])]] = [[], []]
+
+    func add(_ p: V) -> Int {
+        nodes.append(p)
+        edges.append([])
+        return nodes.count - 1
+    }
+    func join(_ i: Int, _ j: Int, _ pts: [V]) {   // pts lead from nodes[i] (not included) to nodes[j] (included)
+        let cost = length([nodes[i]] + pts)
+        edges[i].append((j, cost, pts))
+        edges[j].append((i, cost, Array(pts.dropLast().reversed()) + [nodes[i]]))
+    }
+    func free(_ pts: [V], but: Shape? = nil) -> Bool {
+        for p in pts { for t in shapes where t !== but && t.contains(p, pad - EPS) { return false } }
+        return true
+    }
+
+    var rings: [[Int]] = []
+    for s in shapes {
+        let others = shapes.filter { $0 !== s }
+        // Stops round the outline: evenly spaced, plus where a and b reach it along a radius.
+        var stops: [(angle: Double, end: Int?)] = (0..<samples).map { (2 * Double.pi * Double($0) / Double(samples), nil) }
+        for end in 0...1 {
+            let p = nodes[end]
+            if s.contains(p, -EPS) { continue }
+            let phi = pymod(s.angle(p), TAU)
+            let on = s.edge(phi, pad: pad)
+            if free([on], but: s) && clear(p, on, others, pad) {
+                stops.insert((phi, end), at: stops.filter { $0.angle <= phi }.count)
+            }
+        }
+        var ids: [Int?] = []
+        for (angle, end) in stops {
+            let p = s.edge(angle, pad: pad)
+            ids.append(free([p], but: s) ? add(p) : nil)
+            if let end, let id = ids[ids.count - 1] { join(end, id, Array(line(nodes[end], p).dropFirst())) }
+        }
+        for k in 0..<stops.count {
+            let next = (k + 1) % stops.count
+            guard let i = ids[k], let j = ids[next] else { continue }
+            let delta = pymod(stops[next].angle - stops[k].angle, TAU)
+            let arc = Array(s.walk(stops[k].angle, delta, pad).dropLast()) + [nodes[j]]
+            if free(arc, but: s) { join(i, j, arc) }
+        }
+        rings.append(ids.compactMap { $0 })
+    }
+
+    var rim: [Int?] = []
+    for k in 0..<samples {
+        let p = polar(V(0, 0), RIM, 2 * Double.pi * Double(k) / Double(samples))
+        rim.append(free([p]) ? add(p) : nil)
+    }
+    for k in 0..<samples {
+        guard let i = rim[k], let j = rim[(k + 1) % samples] else { continue }
+        let arc = rimArc(nodes[i], nodes[j])
+        if free(arc) { join(i, j, arc) }
+    }
+    for end in 0...1 {
+        for case let i? in rim where clear(nodes[end], nodes[i], shapes, pad) {
+            join(end, i, Array(line(nodes[end], nodes[i]).dropFirst()))
+        }
+    }
+    for u in rings.indices {   // from one outline straight across to another close by
+        for v in rings.indices where v > u {
+            for i in rings[u] {
+                for j in rings[v] where dist(nodes[i], nodes[j]) < HOP && clear(nodes[i], nodes[j], shapes, pad) {
+                    join(i, j, Array(line(nodes[i], nodes[j]).dropFirst()))
+                }
+            }
+        }
+    }
+
+    // Dijkstra. Ways of the same length to within rounding (mirror images, in a symmetric picture) count as
+    // equal, and the first found wins, so this and weather.py take the same one.
+    let n = nodes.count
+    var best = [Double](repeating: .infinity, count: n), done = [Bool](repeating: false, count: n)
+    var back = [(from: Int, pts: [V])?](repeating: nil, count: n)
+    best[0] = 0
+    while true {
+        var pick: Int?
+        for k in 0..<n where !done[k] && best[k] < .infinity && (pick == nil || best[k] < best[pick!] - 1e-9) { pick = k }
+        guard let i = pick else { return nil }
+        if i == 1 { break }
+        done[i] = true
+        for (j, cost, pts) in edges[i] where !done[j] && best[i] + cost < best[j] - 1e-9 {
+            best[j] = best[i] + cost
+            back[j] = (i, pts)
+        }
+    }
+    var legs: [[V]] = [], at = 1
+    while at != 0 {
+        let step = back[at]!
+        legs.append(step.pts)
+        at = step.from
+    }
+    return legs.reversed().flatMap { $0 }
+}
+
+/// Points from a to b (without a) that stay outside every shape: straight if that's clear, else round the one
+/// shape in the way, else the shortest way along outlines and the rim.
+private func route(_ a: V, _ b: V, _ shapes: [Shape], _ pad: Double = CLEAR) -> [V] {
+    if clear(a, b, shapes, pad) { return Array(line(a, b).dropFirst()) }
+    let hits = shapes.filter { !clear(a, b, [$0], pad) }
+    if hits.count == 1, let way = skirt(hits[0], a, b, shapes, pad), !way.isEmpty { return way }
+    if let way = thread(a, b, shapes, pad), !way.isEmpty { return way }
+    return Array(line(a, b).dropFirst())
+}
+
+/// Where a row runs into shapes between a and b: round the shape on the row's own side of it, so rows above a
+/// shape pass over it and rows below pass under. Shapes that touch are rounded as one.
+private func detour(_ a: V, _ b: V, _ shapes: [Shape]) -> [V] {
+    let hits = shapes.filter { !clear(a, b, [$0]) }
+    if hits.count == 1 {
+        let s = hits[0]
+        let ccw = cross(V(b.x - a.x, b.y - a.y), V(s.c.x - a.x, s.c.y - a.y)) > 0
+        if let way = skirt(s, a, b, shapes, ccw: ccw), !way.isEmpty { return way }
+    }
+    return route(a, b, shapes)
 }
 
 // MARK: Background rows
@@ -407,24 +581,25 @@ private func ringRows(_ c: V, _ r0: Double, _ spacing: Double) -> [Row] {
 private func flow(_ row: [V], _ closed: Bool, _ shapes: [Shape], _ frame: Frame) -> [[V]] {
     var row = row
     if closed {
-        guard let out = row.firstIndex(where: { !frame.contains($0) }) else { return [row] }
+        // A ring that stays in the frame is opened somewhere clear of the shapes.
+        guard let out = row.firstIndex(where: { !frame.contains($0) }) ?? row.firstIndex(where: { !blocked($0, shapes) })
+        else { return [] }
         row = Array(row[out...]) + Array(row[1..<min(out + 1, row.count)])
     }
-    var runs: [[V]] = [], run: [V] = [], inside: (Shape, V)?
+    var runs: [[V]] = [], run: [V] = [], inside = false
     for p in row {
         if !frame.contains(p) {
             if !run.isEmpty { runs.append(run) }
-            run = []; inside = nil
-            continue
+            run = []; inside = false
+        } else if blocked(p, shapes) {
+            inside = true       // run.last, if there is one, is where the row came in
+        } else if inside, let entry = run.last {
+            run += detour(entry, p, shapes)
+            inside = false
+        } else {
+            run.append(p)
+            inside = false
         }
-        let hit = shapes.first { $0.contains(p) }
-        if inside == nil, let hit {
-            inside = (hit, run.last ?? p)
-        } else if let ins = inside, hit !== ins.0 {
-            run += ins.0.around(ins.1, p)
-            inside = nil
-        }
-        if inside == nil { run.append(p) }
     }
     if !run.isEmpty { runs.append(run) }
     return runs
@@ -442,7 +617,7 @@ private func background(_ path: [V], _ rows: [Row], _ shapes: [Shape], _ frame: 
         } else if dist(here, runs.last!.last!) < dist(here, runs[0][0]) {
             runs = runs.reversed().map { $0.reversed() }
         }
-        for r in runs { path += frame.link(path.last!, r[0]) + r }
+        for r in runs { path += frame.link(path.last!, r[0], shapes) + r }
     }
     return path
 }
@@ -646,8 +821,8 @@ private func scene(_ name: WeatherPicture.Condition) -> ([Shape], [([Row], Frame
             (parallelRows(68, 0.1), Frame(hi: base)),
             (parallelRows(0, 0.09) { s, k in 0.01 * sin(2.2 * s + 0.3 * Double(k)) }, Frame(lo: base))])
     case .fog:
-        let banks = [bank(V(0.04, -0.24), 0.9, 0.15, 2.4, 0.3), bank(V(-0.1, -0.46), 0.62, 0.14, 2.8, 1.2),
-                     bank(V(0.02, -0.68), 0.98, 0.15, 2.2, 2.1)]
+        let banks = [bank(V(0.04, -0.24), 0.9, 0.15, 2, 0.3), bank(V(-0.1, -0.46), 0.62, 0.14, 3, 1.2),
+                     bank(V(0.02, -0.68), 0.98, 0.15, 2, 2.1)]
         return (banks, [(parallelRows(0, 0.058) { s, k in 0.026 * sin(3.3 * s + 0.55 * Double(k)) }, Frame())])
     case .clearNight:
         let stars = [sun(V(0.42, -0.24), rIn: 0.09, rOut: 0.22, rays: 5, disc: 0.04),
@@ -663,37 +838,43 @@ private func build(_ condition: WeatherPicture.Condition, _ value: Int) -> ([V],
     var path: [V] = []
     for (i, s) in shapes.enumerated() {
         let nxt = i + 1 < shapes.count ? shapes[i + 1].c : rows[0].pts[0]
-        if !path.isEmpty { path += transit(path.last!, s.c, rows) }
+        if !path.isEmpty { path += transit(path.last!, s.c, rows, Array(shapes[..<i])) }
         path += s.draw(toward: nxt)
     }
     let (row, closed) = rows[0]
-    if !closed { path += outToRim(path.last!, row) }
+    if !closed { path += outToRim(path.last!, row, shapes) }
     for (rows, frame) in passes { path = background(path, rows, shapes, frame) }
     let (text, cap) = panel(value)
     return (path + rimArc(path.last!, text[0]) + text, cap)
 }
 
-/// A move between shapes that the background will wipe out: square across the rows onto the nearest one,
-/// along it, then square across again.
-private func transit(_ a: V, _ b: V, _ rows: [Row]) -> [V] {
+/// A move to the next shape's centre that the background will wipe out: square across the rows onto the
+/// nearest one, along it, then square across again. The background can't wipe it out of a shape that's already
+/// drawn, so if it would cross one, take the next nearest row that keeps clear, or failing that go round.
+private func transit(_ a: V, _ b: V, _ rows: [Row], _ drawn: [Shape]) -> [V] {
     let (row, closed) = rows[0]
-    if closed { return Array(line(a, b).dropFirst()) }
+    if closed { return route(a, b, drawn) }
     let d = V(row.last!.x - row[0].x, row.last!.y - row[0].y)
     let n = V(-d.y / norm(d), d.x / norm(d))
     func across(_ p: V) -> Double { p.x * n.x + p.y * n.y }
     let mid = (across(a) + across(b)) / 2
-    var t = 0.0, best = Double.infinity
-    for r in rows {
-        let o = across(r.pts[r.pts.count / 2])
-        if abs(o - mid) < best { best = abs(o - mid); t = o }
+    let offsets = rows.map { across($0.pts[$0.pts.count / 2]) }
+    let inside = [Double](repeating: 0.0, count: drawn.count)
+    for k in offsets.indices.sorted(by: { (abs(offsets[$0] - mid), $0) < (abs(offsets[$1] - mid), $1) }) {
+        let t = offsets[k]
+        let a1 = V(a.x + (t - across(a)) * n.x, a.y + (t - across(a)) * n.y)
+        let b1 = V(b.x + (t - across(b)) * n.x, b.y + (t - across(b)) * n.y)
+        if !blocked(a1, drawn, inside) && !blocked(b1, drawn, inside)
+            && clear(a, a1, drawn) && clear(a1, b1, drawn) && clear(b1, b, drawn) {
+            return Array(line(a, a1).dropFirst()) + line(a1, b1).dropFirst() + line(b1, b).dropFirst()
+        }
     }
-    let a1 = V(a.x + (t - across(a)) * n.x, a.y + (t - across(a)) * n.y)
-    let b1 = V(b.x + (t - across(b)) * n.x, b.y + (t - across(b)) * n.y)
-    return Array(line(a, a1).dropFirst()) + line(a1, b1).dropFirst() + line(b1, b).dropFirst()
+    return route(a, b, drawn)
 }
 
-/// From the last shape straight out to the rim, square to the background rows, toward the first row's side.
-private func outToRim(_ a: V, _ row: [V]) -> [V] {
+/// From the last shape straight out to the rim, square to the background rows, toward the first row's side;
+/// round any shape in the way.
+private func outToRim(_ a: V, _ row: [V], _ shapes: [Shape]) -> [V] {
     let d = V(row.last!.x - row[0].x, row.last!.y - row[0].y)
     let n = norm(d)
     let normal = V(-d.y / n, d.x / n)
@@ -702,7 +883,7 @@ private func outToRim(_ a: V, _ row: [V]) -> [V] {
     let u = V(sign * normal.x, sign * normal.y)
     let b = a.x * u.x + a.y * u.y
     let t = -b + (b * b - (a.x * a.x + a.y * a.y - RIM * RIM)).squareRoot()
-    return Array(line(a, V(a.x + t * u.x, a.y + t * u.y)).dropFirst())
+    return route(a, V(a.x + t * u.x, a.y + t * u.y), shapes)
 }
 
 private func densify(_ path: [V]) -> [V] {
